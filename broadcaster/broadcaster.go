@@ -71,13 +71,7 @@ func (b *Broadcaster) run() {
 			metrics.OpenConnection()
 			log.Printf("client connected from %s, total clients: %d", client.ip, len(b.clients))
 		case client := <-b.unregister:
-			if _, ok := b.clients[client]; ok {
-				b.connectionLimiter.RemoveConnection(client.ip)
-				delete(b.clients, client)
-				close(client.send)
-				metrics.CloseConnection()
-				log.Printf("client disconnected from %s, total clients: %d", client.ip, len(b.clients))
-			}
+			b.removeClient(client)
 		case message := <-b.broadcast:
 			b.recorder.Record(message)
 			b.messageBuffer = append(b.messageBuffer, message)
@@ -106,19 +100,34 @@ func (b *Broadcaster) run() {
 				zw.Close()
 				compressedPayload := compressed.Bytes()
 
-				for client := range b.clients {
-					select {
-					case client.send <- compressedPayload:
-					default:
-						log.Printf("client %s send buffer full. disconnecting.", client.ip)
-						close(client.send)
-						delete(b.clients, client)
-					}
-				}
+				b.sendToClients(compressedPayload)
 				b.messageBuffer = nil
 			}
 		}
 	}
+}
+
+func (b *Broadcaster) sendToClients(message []byte) {
+	for client := range b.clients {
+		select {
+		case client.send <- message:
+		default:
+			log.Printf("client %s send buffer full. disconnecting.", client.ip)
+			b.removeClient(client)
+		}
+	}
+}
+
+func (b *Broadcaster) removeClient(client *Client) {
+	// The read pump may unregister a client already evicted for being too slow.
+	if _, ok := b.clients[client]; !ok {
+		return
+	}
+	b.connectionLimiter.RemoveConnection(client.ip)
+	delete(b.clients, client)
+	close(client.send)
+	metrics.CloseConnection()
+	log.Printf("client disconnected from %s, total clients: %d", client.ip, len(b.clients))
 }
 
 func (c *Client) readPump() {

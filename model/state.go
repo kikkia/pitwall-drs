@@ -1242,15 +1242,6 @@ func (gs *GlobalState) updateTimingData(payloadBytes []byte) error {
 			if err := applyMapUpdatesToSlice(&existingDriverData.Sectors, sliceUpdates.Sectors); err != nil {
 				fmt.Printf("Warning: Error applying Sectors updates for driver %s: %v\n", driverNumber, err)
 			}
-
-			// If its the last sector finishing then we will add the current timing details as a new
-			// lap to the history
-			if sector, exists := sliceUpdates.Sectors["2"]; exists {
-				if gjson.Get(string(sector), "Value").Exists() && gjson.Get(string(sector), "Value").Str != "" {
-					// fmt.Printf("Update: %s\n", sliceUpdates.Sectors)
-					gs.saveLapToHistory(driverNumber)
-				}
-			}
 		}
 
 		var deletionHint struct {
@@ -1268,6 +1259,11 @@ func (gs *GlobalState) updateTimingData(payloadBytes []byte) error {
 		}
 
 		gs.R.TimingData.Lines[driverNumber] = existingDriverData
+
+		// Save completed laps only after the merged timing data is committed.
+		if sector, exists := sliceUpdates.Sectors["2"]; exists && gjson.GetBytes(sector, "Value").Str != "" {
+			gs.saveLapToHistory(driverNumber)
+		}
 	}
 	return nil
 }
