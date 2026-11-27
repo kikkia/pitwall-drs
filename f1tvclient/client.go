@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"f1sockets/auth"
 
@@ -153,13 +154,51 @@ func (c *F1TVClient) Stop() {
 func (c *F1TVClient) run() {
 	defer c.wg.Done()
 
-	token, err := auth.Authenticate()
-	if err != nil {
-		fmt.Printf("Authentication not available: %v. Falling back to legacy client.\n", err)
-		c.runLegacy()
-		return
+	authConfigured := auth.IsConfigured()
+	backoff := 5 * time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		select {
+		case <-c.stopChan:
+			return
+		default:
+		}
+
+		token, err := auth.Authenticate()
+		if err == nil {
+			if c.runNewStream(token) {
+				backoff = 5 * time.Second
+			}
+			select {
+			case <-c.stopChan:
+				return
+			default:
+			}
+			fmt.Printf("Reconnecting F1TV SignalR in %s...\n", backoff)
+		} else {
+			if !authConfigured {
+				fmt.Printf("Authentication not configured: %v. Falling back to legacy client.\n", err)
+				c.runLegacy()
+				return
+			}
+			fmt.Printf("Authentication failed: %v. Retrying in %s...\n", err, backoff)
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-c.stopChan:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
 	}
-	c.runNewStream(token)
 }
 
 func (c *F1TVClient) IsRunning() bool {

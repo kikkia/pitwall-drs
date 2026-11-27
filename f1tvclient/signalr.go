@@ -3,6 +3,7 @@ package f1tvclient
 import (
 	"context"
 	"encoding/json"
+	"f1sockets/auth"
 	"fmt"
 	"net/http"
 
@@ -10,9 +11,10 @@ import (
 	"github.com/philippseith/signalr"
 )
 
-func (c *F1TVClient) runNewStream(token string) {
+func (c *F1TVClient) runNewStream(token string) bool {
 	var clientCtx context.Context
 	clientCtx, c.cancel = context.WithCancel(context.Background())
+	defer c.cancel()
 
 	headers := func() http.Header {
 		h := http.Header{}
@@ -28,31 +30,38 @@ func (c *F1TVClient) runNewStream(token string) {
 	)
 	if err != nil {
 		fmt.Printf("Error creating SignalR client: %v. Client will not run.\n", err)
-		return
+		return false
 	}
 	c.conn = client
 
-	stateChan := make(chan signalr.ClientState, 1)
+	stateChan := make(chan signalr.ClientState, 4)
 	cancelObserve := c.conn.ObserveStateChanged(stateChan)
 	defer cancelObserve()
 
 	c.conn.Start()
 
+	everConnected := false
 	for {
 		select {
 		case <-c.stopChan:
 			fmt.Println("Stopped the F1TV Connection")
-			return
+			return everConnected
 		case state := <-stateChan:
 			switch state {
 			case signalr.ClientConnected:
+				everConnected = true
 				fmt.Println("Connected to F1TV SignalR.")
 				c.subscribeToTopics()
 			case signalr.ClientClosed:
-				fmt.Println("F1TV connection lost. Attempting to reconnect...")
-				fmt.Println("DEBUG: Client state changed to: Closed.")
+				if !everConnected {
+					fmt.Println("F1TV SignalR closed before connecting; invalidating cached token and retrying...")
+					auth.InvalidateToken(token)
+				} else {
+					fmt.Println("F1TV connection lost. Reconnecting...")
+				}
+				return everConnected
 			default:
-				fmt.Printf("DEBUG: Client state changed to: UNKNOWN (%v)\n", state)
+				fmt.Printf("DEBUG: Client state changed to: %v\n", state)
 			}
 		}
 	}

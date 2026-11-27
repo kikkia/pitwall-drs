@@ -161,3 +161,10 @@ func (vc *ValkeyClient) GetLoginSession(ctx context.Context) (*LoginSession, err
 
 	return &loginSession, nil
 }
+
+func (vc *ValkeyClient) DeleteLoginSession(ctx context.Context) error {
+	if err := vc.client.Del(ctx, "login_session").Err(); err != nil {
+		return fmt.Errorf("failed to delete login session from Valkey: %w", err)
+	}
+	return nil
+}

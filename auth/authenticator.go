@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"f1sockets/metrics"
 	"f1sockets/valkeyclient"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -29,8 +31,9 @@ type authResponsePayload struct {
 var (
 	tokenCache struct {
 		sync.RWMutex
-		token   string
-		expires time.Time
+		token            string
+		expires          time.Time
+		rejectedEnvToken string
 	}
 	httpClient = &http.Client{Timeout: 90 * time.Second}
 	valkey     *valkeyclient.ValkeyClient
@@ -40,9 +43,97 @@ func SetValkeyClient(client *valkeyclient.ValkeyClient) {
 	valkey = client
 }
 
-func Authenticate() (string, error) {
+func parseJWTExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(claims.Exp, 0), true
+}
+
+func InvalidateToken(badToken string) {
+	tokenCache.Lock()
+	if badToken == "" || tokenCache.token == badToken {
+		tokenCache.token = ""
+		tokenCache.expires = time.Time{}
+	}
+	if badToken != "" && badToken == os.Getenv("F1_TV_TOKEN") {
+		tokenCache.rejectedEnvToken = badToken
+	}
+	tokenCache.Unlock()
+
+	if valkey != nil {
+		if err := valkey.DeleteLoginSession(context.Background()); err != nil {
+			fmt.Printf("Warning: Failed to delete invalidated login session from Valkey: %v\n", err)
+		}
+	}
+}
+
+func HasValidToken(minValidUntil time.Time) bool {
+	if minValidUntil.IsZero() {
+		minValidUntil = time.Now().Add(1 * time.Hour)
+	}
+
 	tokenCache.RLock()
-	if tokenCache.token != "" && time.Now().Before(tokenCache.expires.Add(-1*time.Hour)) {
+	if tokenCache.token != "" && tokenCache.expires.After(minValidUntil) {
+		tokenCache.RUnlock()
+		return true
+	}
+	rejectedEnv := tokenCache.rejectedEnvToken
+	tokenCache.RUnlock()
+
+	if valkey != nil {
+		session, err := valkey.GetLoginSession(context.Background())
+		if err == nil && session != nil && time.Unix(session.Expires, 0).After(minValidUntil) {
+			tokenCache.Lock()
+			if tokenCache.token == "" || tokenCache.expires.Unix() < session.Expires {
+				tokenCache.token = session.Session
+				tokenCache.expires = time.Unix(session.Expires, 0)
+			}
+			tokenCache.Unlock()
+			return true
+		}
+	}
+
+	if envToken := os.Getenv("F1_TV_TOKEN"); envToken != "" && envToken != rejectedEnv {
+		if exp, ok := parseJWTExpiry(envToken); ok && exp.After(minValidUntil) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func IsConfigured() bool {
+	return (os.Getenv("F1_EMAIL") != "" && os.Getenv("F1_PASSWORD") != "" && os.Getenv("F1_AUTH_URL") != "") ||
+		os.Getenv("F1_TV_TOKEN") != ""
+}
+
+func Authenticate() (string, error) {
+	return authenticate(time.Now().Add(1 * time.Hour))
+}
+
+func EnsureValidToken(minValidUntil time.Time) (string, error) {
+	minDefault := time.Now().Add(1 * time.Hour)
+	if minValidUntil.Before(minDefault) {
+		minValidUntil = minDefault
+	}
+	return authenticate(minValidUntil)
+}
+
+func authenticate(minValidUntil time.Time) (string, error) {
+	tokenCache.RLock()
+	if tokenCache.token != "" && tokenCache.expires.After(minValidUntil) {
 		fmt.Println("Using in-memory cached F1TV token.")
 		token := tokenCache.token
 		tokenCache.RUnlock()
@@ -54,7 +145,7 @@ func Authenticate() (string, error) {
 		session, err := valkey.GetLoginSession(context.Background())
 		if err != nil {
 			fmt.Printf("Error getting login session from Valkey: %v\n", err)
-		} else if session != nil && time.Now().Unix() < session.Expires {
+		} else if session != nil && time.Unix(session.Expires, 0).After(minValidUntil) {
 			fmt.Println("Using F1TV token from durable cache (Valkey).")
 			// valkey -> in-mem
 			tokenCache.Lock()
@@ -71,16 +162,26 @@ func Authenticate() (string, error) {
 	tokenCache.Lock()
 	defer tokenCache.Unlock()
 
-	if tokenCache.token != "" && time.Now().Before(tokenCache.expires.Add(-1*time.Hour)) {
+	if tokenCache.token != "" && tokenCache.expires.After(minValidUntil) {
 		fmt.Println("Using in-memory cached F1TV token (refreshed by another process).")
 		return tokenCache.token, nil
 	}
 
-	if token := os.Getenv("F1_TV_TOKEN"); token != "" {
-		fmt.Println("Using F1_TV_TOKEN from environment variable for testing and caching it.")
-		tokenCache.token = token
-		tokenCache.expires = time.Now().AddDate(10, 0, 0)
-		return token, nil
+	if token := os.Getenv("F1_TV_TOKEN"); token != "" && token != tokenCache.rejectedEnvToken {
+		if exp, ok := parseJWTExpiry(token); ok {
+			if exp.After(minValidUntil) {
+				fmt.Printf("Using F1_TV_TOKEN from environment variable (expires at %s).\n", exp.Format(time.RFC3339))
+				tokenCache.token = token
+				tokenCache.expires = exp
+				return token, nil
+			}
+			fmt.Printf("F1_TV_TOKEN from environment expired or expiring before %s (%s); falling back to auth service.\n", minValidUntil.Format(time.RFC3339), exp.Format(time.RFC3339))
+		} else {
+			fmt.Println("Using F1_TV_TOKEN from environment variable (could not parse expiry; caching for 1h).")
+			tokenCache.token = token
+			tokenCache.expires = time.Now().Add(1 * time.Hour)
+			return token, nil
+		}
 	}
 
 	fmt.Println("No valid cached token found. Fetching new token from auth service.")
