@@ -193,46 +193,50 @@ func authenticate(minValidUntil time.Time) (string, error) {
 
 	if email == "" || password == "" || authURL == "" {
 		err := fmt.Errorf("F1_EMAIL, F1_PASSWORD, and F1_AUTH_URL environment variables must be set")
-		metrics.TokenFetchFailed()
+		metrics.TokenFetchFailed(err.Error())
 		return "", err
 	}
 
 	reqBody, err := json.Marshal(authRequestPayload{Email: email, Password: password})
 	if err != nil {
-		metrics.TokenFetchFailed()
-		return "", fmt.Errorf("failed to marshal auth request body: %w", err)
+		err = fmt.Errorf("failed to marshal auth request body: %w", err)
+		metrics.TokenFetchFailed(err.Error())
+		return "", err
 	}
 
 	req, err := http.NewRequest("POST", authURL, bytes.NewBuffer(reqBody))
 	if err != nil {
-		metrics.TokenFetchFailed()
-		return "", fmt.Errorf("failed to create auth request: %w", err)
+		err = fmt.Errorf("failed to create auth request: %w", err)
+		metrics.TokenFetchFailed(err.Error())
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		metrics.TokenFetchFailed()
-		return "", fmt.Errorf("failed to execute auth request: %w", err)
+		err = fmt.Errorf("failed to execute auth request: %w", err)
+		metrics.TokenFetchFailed(err.Error())
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		err := fmt.Errorf("auth service returned non-OK status %d: %s", resp.StatusCode, string(bodyBytes))
-		metrics.TokenFetchFailed()
+		metrics.TokenFetchFailed(err.Error())
 		return "", err
 	}
 
 	var respPayload authResponsePayload
 	if err := json.NewDecoder(resp.Body).Decode(&respPayload); err != nil {
-		metrics.TokenFetchFailed()
-		return "", fmt.Errorf("failed to decode auth response: %w", err)
+		err = fmt.Errorf("failed to decode auth response: %w", err)
+		metrics.TokenFetchFailed(err.Error())
+		return "", err
 	}
 
 	if respPayload.LoginSession.SubscriptionToken == "" {
 		err := fmt.Errorf("auth service response did not contain a subscription token")
-		metrics.TokenFetchFailed()
+		metrics.TokenFetchFailed(err.Error())
 		return "", err
 	}
 

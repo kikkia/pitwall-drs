@@ -104,9 +104,24 @@ func TokenFetchSuccess() {
 	Client.Incr("f1_socket_proxy.auth.token_fetch_success", nil, 1)
 }
 
-func TokenFetchFailed() {
+func TokenFetchFailed(reason string) {
 	if Client == nil {
 		return
 	}
 	Client.Incr("f1_socket_proxy.auth.token_fetch_failed", nil, 1)
+	if reason == "" {
+		reason = "unknown error"
+	}
+	if len(reason) > 500 {
+		reason = reason[:500] + "..."
+	}
+	Client.Event(&statsd.Event{
+		Title:          "F1TV Login Failed",
+		Text:           reason,
+		AlertType:      statsd.Error,
+		Priority:       statsd.Normal,
+		AggregationKey: "f1_socket_proxy.auth.login_failed",
+		SourceTypeName: "f1_socket_proxy",
+		Tags:           []string{"event:f1tv_login_failed"},
+	})
 }
